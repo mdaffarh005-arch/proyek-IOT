@@ -1,0 +1,669 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <LittleFS.h>
+#include <DHT.h>
+
+// ===================== KONFIGURASI JARINGAN & MQTT =====================
+// Di Wokwi gunakan SSID "Wokwi-GUEST" dan password ""; di breadboard/Wi-Fi nyata sesuaikan
+const char* WIFI_SSID      = "Wokwi-GUEST";
+const char* WIFI_PASS      = "";
+
+const char* MQTT_SERVER    = "broker.hivemq.com";
+const uint16_t MQTT_PORT   = 1883;
+const char* MQTT_CLIENT_ID = "esp32_room3_node_01";
+
+// Kontrak Topik MQTT
+const char* TOPIC_TELEMETRY = "factory/room3/telemetry";
+const char* TOPIC_CONTROL   = "factory/room3/control";
+const char* TOPIC_ALARM     = "factory/room3/alarm";
+const char* TOPIC_STATUS    = "factory/room3/status";
+
+// Berkas Buffer LittleFS
+const char* BUFFER_FILE_PATH = "/sensor_buffer.txt";
+
+// ===================== PEMETAAN PIN HARDWARE =====================
+#define DHT_PIN         21
+#define DHT_TYPE        DHT11
+#define POT_ADC_PIN     34   // ADC1 (aman saat Wi-Fi aktif)
+#define BTN_ESTOP_PIN   25   // 1 Tombol: tekan cepat = Emergency Stop (ISR), tahan >=2s = Reset
+#define LED_GREEN_PIN   26   // Aktuator / Relay (LED Hijau)
+#define LED_YELLOW_PIN  27   // Status / Mode AUTO-MANUAL (LED Kuning)
+#define LED_RED_PIN     14   // Alarm Kondisi Kritis / Emergency (LED Merah)
+
+// ===================== EVENT GROUP & STRUKTUR DATA =====================
+#define EVT_EMERGENCY_BIT   (1 << 0) // 0x01: Emergency Stop aktif
+#define EVT_CRITICAL_BIT    (1 << 1) // 0x02: Suhu kritis aktif
+#define EVT_WIFI_OK_BIT     (1 << 2) // 0x04: Wi-Fi & MQTT siap
+
+struct SensorReading {
+  float temperature;
+  float humidity;
+  float potVoltage;     // Tegangan analog (0.00 - 3.30 V)
+  uint32_t timestampMs;
+};
+
+struct SystemState {
+  float temperature     = 0.0f;
+  float humidity        = 0.0f;
+  float potVoltage      = 0.0f;
+  float tempActuatorMax = 28.0f; // Mode AUTO: relay aktif jika suhu < nilai ini
+  float tempCriticalMin = 30.0f; // Kondisi kritis jika suhu >= nilai ini
+  float potVoltageMax   = 3.00f; // Batas aman tegangan potensiometer
+  bool autoMode         = true;  // Default: AUTO
+  bool manualRelay      = false; // Status relay saat mode MANUAL
+  bool relayState       = false; // Status aktual aktuator / LED Hijau
+  bool emergency        = false; // Status tombol Emergency Stop
+  bool critical         = false; // Status ambang kritis
+};
+
+DHT dht(DHT_PIN, DHT_TYPE);
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+WebServer webServer(80);
+
+QueueHandle_t sensorQueue;
+SemaphoreHandle_t stateMutex;
+SemaphoreHandle_t isrSemaphore;
+EventGroupHandle_t sysEventGroup;
+
+SystemState currentState;
+volatile bool isrTriggeredFlag = false;
+volatile uint32_t lastIsrMillis = 0;
+
+// ===================== INTERRUPT SERVICE ROUTINE (ISR) =====================
+void IRAM_ATTR emergencyButtonISR() {
+  uint32_t now = millis();
+  if (now - lastIsrMillis > 150) {
+    lastIsrMillis = now;
+    isrTriggeredFlag = true;
+    xEventGroupSetBitsFromISR(sysEventGroup, EVT_EMERGENCY_BIT, NULL);
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    xSemaphoreGiveFromISR(isrSemaphore, &xHigherPriorityTaskWoken);
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+  }
+}
+
+// ===================== HELPER INTERLOCK & MODE =====================
+void clearEmergencyState(const char* source) {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  currentState.emergency = false;
+  isrTriggeredFlag = false;
+  xEventGroupClearBits(sysEventGroup, EVT_EMERGENCY_BIT);
+  xSemaphoreGive(stateMutex);
+  Serial.printf("[INTERLOCK] Status Emergency di-reset via %s.\n", source);
+}
+
+void triggerEmergencyFromGui() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  currentState.emergency = true;
+  currentState.relayState = false;
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_RED_PIN, HIGH);
+  xEventGroupSetBits(sysEventGroup, EVT_EMERGENCY_BIT);
+  xSemaphoreGive(stateMutex);
+  Serial.println("[GUI] Emergency Stop diaktifkan dari Web GUI.");
+}
+
+// ===================== HELPER LITTLEFS & PAYLOAD JSON =====================
+bool initLittleFS() {
+  if (!LittleFS.begin(true)) {
+    Serial.println("[LittleFS] Gagal menginisialisasi LittleFS!");
+    return false;
+  }
+  Serial.println("[LittleFS] Berhasil diinisialisasi.");
+  return true;
+}
+
+void buildTelemetryJson(const SystemState& st, char* outBuf, size_t bufLen) {
+  StaticJsonDocument<256> doc;
+  doc["temperature"] = serialized(String(st.temperature, 1));
+  doc["humidity"]    = serialized(String(st.humidity, 1));
+  doc["potensiometer"] = serialized(String(st.potVoltage, 2));
+  doc["mode"]        = st.autoMode ? "AUTO" : "MANUAL";
+  doc["relay"]       = st.relayState ? 1 : 0;
+
+  if (st.emergency) {
+    doc["interlock_status"] = "EMERGENCY_STOP";
+  } else if (st.critical) {
+    doc["interlock_status"] = "CRITICAL";
+  } else {
+    doc["interlock_status"] = "OK";
+  }
+
+  serializeJson(doc, outBuf, bufLen);
+}
+
+void appendToLittleFSBuffer(const char* jsonLine) {
+  File f = LittleFS.open(BUFFER_FILE_PATH, FILE_APPEND);
+  if (!f) {
+    Serial.println("[LittleFS] Gagal membuka file buffer untuk menulis.");
+    return;
+  }
+  f.println(jsonLine);
+  f.close();
+  Serial.printf("[LittleFS] Data tersimpan offline: %s\n", jsonLine);
+}
+
+void flushLittleFSBuffer() {
+  if (!LittleFS.exists(BUFFER_FILE_PATH)) return;
+  if (!mqttClient.connected()) return;
+
+  File f = LittleFS.open(BUFFER_FILE_PATH, FILE_READ);
+  if (!f) return;
+
+  Serial.println("[LittleFS] Memulai burst flush data buffer...");
+  int flushedCount = 0;
+
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+
+    if (mqttClient.publish(TOPIC_TELEMETRY, line.c_str(), false)) {
+      flushedCount++;
+      delay(20);
+    } else {
+      Serial.println("[LittleFS] Gagal publish saat flush, berhenti sementara.");
+      break;
+    }
+  }
+  f.close();
+
+  if (flushedCount > 0 && mqttClient.connected()) {
+    LittleFS.remove(BUFFER_FILE_PATH);
+    Serial.printf("[LittleFS] Selesai flush %d data & buffer dibersihkan.\n", flushedCount);
+  }
+}
+
+void publishAlarmEvent(const char* reason, float tempVal) {
+  if (!mqttClient.connected()) return;
+
+  StaticJsonDocument<200> alarmDoc;
+  alarmDoc["node"]         = MQTT_CLIENT_ID;
+  alarmDoc["alarm"]        = true;
+  alarmDoc["reason"]       = reason;
+  alarmDoc["temperature"]  = serialized(String(tempVal, 1));
+  alarmDoc["timestamp_ms"] = millis();
+
+  char alarmPayload[200];
+  serializeJson(alarmDoc, alarmPayload, sizeof(alarmPayload));
+
+  mqttClient.publish(TOPIC_ALARM, alarmPayload, true);
+  Serial.printf("[ALARM QoS1] Terkirim: %s\n", alarmPayload);
+}
+
+// ===================== CALLBACK DOWNLINK MQTT =====================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  char msg[160];
+  size_t copyLen = (length < sizeof(msg) - 1) ? length : (sizeof(msg) - 1);
+  memcpy(msg, payload, copyLen);
+  msg[copyLen] = '\0';
+
+  Serial.printf("[MQTT RX] Topik: %s | Payload: %s\n", topic, msg);
+
+  if (strcmp(topic, TOPIC_CONTROL) != 0) return;
+
+  StaticJsonDocument<160> doc;
+  DeserializationError err = deserializeJson(doc, msg);
+  if (err) {
+    Serial.println("[MQTT RX] JSON tidak valid, diabaikan.");
+    return;
+  }
+
+  if (doc.containsKey("reset_emergency") && doc["reset_emergency"] == true) {
+    clearEmergencyState("MQTT");
+  }
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  if (doc.containsKey("mode")) {
+    const char* modeStr = doc["mode"];
+    if (strcasecmp(modeStr, "AUTO") == 0) {
+      currentState.autoMode = true;
+      Serial.println("[CONTROL] Mode diubah ke AUTO");
+    } else if (strcasecmp(modeStr, "MANUAL") == 0) {
+      currentState.autoMode = false;
+      Serial.println("[CONTROL] Mode diubah ke MANUAL");
+    }
+  }
+
+  if (doc.containsKey("relay")) {
+    int relayVal = doc["relay"].as<int>();
+    if (!currentState.autoMode) {
+      currentState.manualRelay = (relayVal == 1);
+      Serial.printf("[CONTROL] Manual relay di-set ke: %d\n", currentState.manualRelay ? 1 : 0);
+    } else {
+      Serial.println("[CONTROL] Perintah relay diabaikan karena sistem sedang mode AUTO.");
+    }
+  }
+
+  xSemaphoreGive(stateMutex);
+}
+
+// ===================== WEB GUI HANDLERS =====================
+String buildGuiHtml(const SystemState& st, const String& ipStr) {
+  String interlockText = st.emergency ? "EMERGENCY_STOP" : (st.critical ? "CRITICAL" : "OK");
+  String modeText      = st.autoMode ? "AUTO" : "MANUAL";
+  String relayText     = st.relayState ? "ON (1)" : "OFF (0)";
+
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Safety Interlock GUI - ESP32</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #12161f; color: #eef2f7; margin: 0; padding: 16px; }
+    .wrap { max-width: 640px; margin: 0 auto; }
+    .card { background: #1c2331; border: 1px solid #2d3748; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    h2 { margin: 0 0 6px 0; font-size: 20px; }
+    .sub { color: #9fb0c7; font-size: 13px; margin-bottom: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .box { background: #141923; padding: 12px; border-radius: 8px; border: 1px solid #263042; }
+    .lbl { font-size: 12px; color: #9fb0c7; }
+    .val { font-size: 18px; font-weight: bold; margin-top: 4px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button, input[type=submit] {
+      border: none; border-radius: 7px; padding: 10px 14px; font-weight: bold; cursor: pointer;
+    }
+    .btn-green { background: #16a34a; color: #fff; }
+    .btn-amber { background: #d97706; color: #fff; }
+    .btn-red { background: #dc2626; color: #fff; }
+    .btn-blue { background: #2563eb; color: #fff; }
+    label { display: block; font-size: 13px; color: #cbd5e1; margin-top: 10px; }
+    input[type=number] {
+      width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px;
+      border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #fff;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2>Smart Industrial Room &amp; Safety Interlock</h2>
+    <div class="sub">IP ESP32: )rawliteral" + ipStr + R"rawliteral( &bull; Refresh otomatis tiap 3 detik</div>
+    <div class="grid">
+      <div class="box"><div class="lbl">Suhu DHT11</div><div class="val" id="temp">)rawliteral" + String(st.temperature, 1) + R"rawliteral( &deg;C</div></div>
+      <div class="box"><div class="lbl">Kelembaban DHT11</div><div class="val" id="hum">)rawliteral" + String(st.humidity, 1) + R"rawliteral( %</div></div>
+      <div class="box"><div class="lbl">Potensiometer (ADC1)</div><div class="val" id="pot">)rawliteral" + String(st.potVoltage, 2) + R"rawliteral( V</div></div>
+      <div class="box"><div class="lbl">Status Interlock</div><div class="val" id="interlock">)rawliteral" + interlockText + R"rawliteral(</div></div>
+      <div class="box"><div class="lbl">Mode Sistem</div><div class="val" id="mode">)rawliteral" + modeText + R"rawliteral(</div></div>
+      <div class="box"><div class="lbl">Relay / LED Hijau</div><div class="val" id="relay">)rawliteral" + relayText + R"rawliteral(</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Kontrol Cepat</h2>
+    <div class="row">
+      <button class="btn-blue" onclick="sendCmd('/action?mode=AUTO')">Mode AUTO</button>
+      <button class="btn-amber" onclick="sendCmd('/action?mode=MANUAL')">Mode MANUAL</button>
+      <button class="btn-green" onclick="sendCmd('/action?relay=1')">Relay ON (Manual)</button>
+      <button class="btn-red" onclick="sendCmd('/action?relay=0')">Relay OFF (Manual)</button>
+      <button class="btn-green" onclick="sendCmd('/action?reset=1')">Reset Emergency</button>
+      <button class="btn-red" onclick="sendCmd('/action?estop=1')">Set Emergency</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Pengaturan Ambang Batas</h2>
+    <form method="POST" action="/thresholds">
+      <label>Batas Maks Suhu Aktuator AUTO (&deg;C, relay ON jika &lt; nilai ini)</label>
+      <input type="number" step="0.5" name="tmax" value=")rawliteral" + String(st.tempActuatorMax, 1) + R"rawliteral(">
+      <label>Batas Min Suhu Kritis (&deg;C, alarm aktif jika &ge; nilai ini)</label>
+      <input type="number" step="0.5" name="tcrit" value=")rawliteral" + String(st.tempCriticalMin, 1) + R"rawliteral(">
+      <label>Batas Aman Tegangan Potensiometer (V)</label>
+      <input type="number" step="0.1" name="vmax" value=")rawliteral" + String(st.potVoltageMax, 2) + R"rawliteral(">
+      <div class="row"><input type="submit" class="btn-blue" value="Simpan Ambang Batas"></div>
+    </form>
+  </div>
+</div>
+
+<script>
+async function sendCmd(url) {
+  await fetch(url);
+  refreshData();
+}
+async function refreshData() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    document.getElementById('temp').innerText = d.temperature.toFixed(1) + ' °C';
+    document.getElementById('hum').innerText = d.humidity.toFixed(1) + ' %';
+    document.getElementById('pot').innerText = d.potVoltage.toFixed(2) + ' V';
+    document.getElementById('interlock').innerText = d.interlock;
+    document.getElementById('mode').innerText = d.mode;
+    document.getElementById('relay').innerText = d.relay ? 'ON (1)' : 'OFF (0)';
+  } catch (e) {}
+}
+setInterval(refreshData, 3000);
+</script>
+</body>
+</html>
+)rawliteral";
+  return html;
+}
+
+void setupWebGui() {
+  webServer.on("/", HTTP_GET, []() {
+    SystemState snap;
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    snap = currentState;
+    xSemaphoreGive(stateMutex);
+    webServer.send(200, "text/html", buildGuiHtml(snap, WiFi.localIP().toString()));
+  });
+
+  webServer.on("/api/status", HTTP_GET, []() {
+    SystemState snap;
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    snap = currentState;
+    xSemaphoreGive(stateMutex);
+
+    StaticJsonDocument<256> doc;
+    doc["temperature"] = snap.temperature;
+    doc["humidity"]    = snap.humidity;
+    doc["potVoltage"]  = snap.potVoltage;
+    doc["mode"]        = snap.autoMode ? "AUTO" : "MANUAL";
+    doc["relay"]       = snap.relayState ? 1 : 0;
+    doc["interlock"]   = snap.emergency ? "EMERGENCY_STOP" : (snap.critical ? "CRITICAL" : "OK");
+
+    String out;
+    serializeJson(doc, out);
+    webServer.send(200, "application/json", out);
+  });
+
+  webServer.on("/action", HTTP_GET, []() {
+    if (webServer.hasArg("reset") && webServer.arg("reset") == "1") {
+      clearEmergencyState("Web GUI");
+    }
+    if (webServer.hasArg("estop") && webServer.arg("estop") == "1") {
+      triggerEmergencyFromGui();
+    }
+
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    if (webServer.hasArg("mode")) {
+      String m = webServer.arg("mode");
+      if (m == "AUTO") currentState.autoMode = true;
+      else if (m == "MANUAL") currentState.autoMode = false;
+    }
+    if (webServer.hasArg("relay")) {
+      int rVal = webServer.arg("relay").toInt();
+      if (!currentState.autoMode) {
+        currentState.manualRelay = (rVal == 1);
+      }
+    }
+    xSemaphoreGive(stateMutex);
+
+    webServer.send(200, "text/plain", "OK");
+  });
+
+  webServer.on("/thresholds", HTTP_POST, []() {
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    if (webServer.hasArg("tmax"))  currentState.tempActuatorMax = webServer.arg("tmax").toFloat();
+    if (webServer.hasArg("tcrit")) currentState.tempCriticalMin = webServer.arg("tcrit").toFloat();
+    if (webServer.hasArg("vmax"))  currentState.potVoltageMax   = webServer.arg("vmax").toFloat();
+    xSemaphoreGive(stateMutex);
+
+    webServer.sendHeader("Location", "/");
+    webServer.send(303);
+  });
+
+  webServer.begin();
+  Serial.println("[GUI] Web Server aktif di port 80.");
+}
+
+// ===================== KONEKSI WI-FI & MQTT =====================
+void ensureWiFiAndMqtt() {
+  if (WiFi.status() != WL_CONNECTED) {
+    xEventGroupClearBits(sysEventGroup, EVT_WIFI_OK_BIT);
+    static uint32_t lastWifiTry = 0;
+    if (millis() - lastWifiTry > 3000) {
+      lastWifiTry = millis();
+      Serial.printf("[WiFi] Menghubungkan ke %s...\n", WIFI_SSID);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    return;
+  }
+
+  static bool ipPrinted = false;
+  if (!ipPrinted) {
+    ipPrinted = true;
+    Serial.printf("[WiFi] Terhubung! Alamat IP GUI: http://%s/\n", WiFi.localIP().toString().c_str());
+  }
+
+  webServer.handleClient();
+
+  if (!mqttClient.connected()) {
+    xEventGroupClearBits(sysEventGroup, EVT_WIFI_OK_BIT);
+    static uint32_t lastMqttTry = 0;
+    if (millis() - lastMqttTry > 3000) {
+      lastMqttTry = millis();
+      Serial.printf("[MQTT] Menghubungkan ke broker %s...\n", MQTT_SERVER);
+
+      bool connected = mqttClient.connect(
+        MQTT_CLIENT_ID,
+        nullptr,
+        nullptr,
+        TOPIC_STATUS,
+        1,
+        true,
+        "OFFLINE"
+      );
+
+      if (connected) {
+        Serial.println("[MQTT] Terhubung ke broker!");
+        mqttClient.publish(TOPIC_STATUS, "ONLINE", true);
+        mqttClient.subscribe(TOPIC_CONTROL, 1);
+        xEventGroupSetBits(sysEventGroup, EVT_WIFI_OK_BIT);
+        flushLittleFSBuffer();
+      } else {
+        Serial.printf("[MQTT] Gagal konek, rc=%d\n", mqttClient.state());
+      }
+    }
+  } else {
+    xEventGroupSetBits(sysEventGroup, EVT_WIFI_OK_BIT);
+    mqttClient.loop();
+  }
+}
+
+// ===================== FREERTOS TASKS =====================
+void TaskSensor(void* pvParameters) {
+  (void) pvParameters;
+  const TickType_t xDelay = pdMS_TO_TICKS(3000);
+
+  for (;;) {
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    int rawAdc = analogRead(POT_ADC_PIN);
+    float voltage = (rawAdc / 4095.0f) * 3.3f;
+
+    if (!isnan(t) && !isnan(h)) {
+      SensorReading reading;
+      reading.temperature = t;
+      reading.humidity    = h;
+      reading.potVoltage  = voltage;
+      reading.timestampMs = millis();
+
+      xQueueSend(sensorQueue, &reading, pdMS_TO_TICKS(100));
+    } else {
+      Serial.println("[SENSOR] Pembacaan DHT11 NaN, dilewati.");
+    }
+
+    vTaskDelay(xDelay);
+  }
+}
+
+void TaskControlLogic(void* pvParameters) {
+  (void) pvParameters;
+  SensorReading rxData;
+  bool prevEmergency = false;
+  bool prevCritical  = false;
+
+  for (;;) {
+    // 1 tombol di GPIO 25: tekan cepat = ISR Emergency Stop, tekan tahan >= 2 detik = Reset Emergency
+    static uint32_t holdStartMs = 0;
+    static bool holdingBtn = false;
+    static bool resetDoneInHold = false;
+
+    if (digitalRead(BTN_ESTOP_PIN) == LOW) {
+      if (!holdingBtn) {
+        holdingBtn = true;
+        holdStartMs = millis();
+        resetDoneInHold = false;
+      } else if (!resetDoneInHold && (millis() - holdStartMs >= 2000)) {
+        resetDoneInHold = true;
+        xSemaphoreTake(stateMutex, portMAX_DELAY);
+        bool wasEmergency = currentState.emergency;
+        currentState.emergency = false;
+        isrTriggeredFlag = false;
+        xEventGroupClearBits(sysEventGroup, EVT_EMERGENCY_BIT);
+        xSemaphoreGive(stateMutex);
+
+        if (wasEmergency) {
+          Serial.println("[RESET] Long-press (>=2s) terdeteksi: Status Emergency di-reset.");
+          digitalWrite(LED_YELLOW_PIN, LOW);
+          vTaskDelay(pdMS_TO_TICKS(150));
+          digitalWrite(LED_YELLOW_PIN, HIGH);
+        }
+      }
+    } else {
+      holdingBtn = false;
+      resetDoneInHold = false;
+    }
+
+    // Respons cepat jika ada sinyal ISR tombol Emergency Stop (GPIO 25)
+    if (xSemaphoreTake(isrSemaphore, pdMS_TO_TICKS(50)) == pdTRUE) {
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      currentState.emergency = true;
+      currentState.relayState = false;
+      digitalWrite(LED_GREEN_PIN, LOW);
+      digitalWrite(LED_RED_PIN, HIGH);
+      xSemaphoreGive(stateMutex);
+      Serial.println("[ISR] Tombol EMERGENCY STOP ditekan! Aktuator OFF instan.");
+    }
+
+    // Ambil data sensor terbaru dari Queue jika tersedia
+    if (xQueueReceive(sensorQueue, &rxData, pdMS_TO_TICKS(50)) == pdTRUE) {
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      currentState.temperature = rxData.temperature;
+      currentState.humidity    = rxData.humidity;
+      currentState.potVoltage  = rxData.potVoltage;
+
+      currentState.critical = (currentState.temperature >= currentState.tempCriticalMin);
+      if (currentState.critical) {
+        xEventGroupSetBits(sysEventGroup, EVT_CRITICAL_BIT);
+      } else {
+        xEventGroupClearBits(sysEventGroup, EVT_CRITICAL_BIT);
+      }
+
+      if (currentState.emergency) {
+        currentState.relayState = false;
+      } else if (currentState.autoMode) {
+        bool potSafe = (currentState.potVoltage < currentState.potVoltageMax);
+        currentState.relayState = (currentState.temperature < currentState.tempActuatorMax) && potSafe;
+      } else {
+        currentState.relayState = currentState.manualRelay;
+      }
+
+      digitalWrite(LED_GREEN_PIN, currentState.relayState ? HIGH : LOW);
+      digitalWrite(LED_YELLOW_PIN, currentState.autoMode ? HIGH : LOW);
+      digitalWrite(LED_RED_PIN, (currentState.emergency || currentState.critical) ? HIGH : LOW);
+
+      bool nowEmergency = currentState.emergency;
+      bool nowCritical  = currentState.critical;
+      float tempNow     = currentState.temperature;
+      xSemaphoreGive(stateMutex);
+
+      if (nowEmergency && !prevEmergency) {
+        publishAlarmEvent("EMERGENCY_STOP_ISR", tempNow);
+      }
+      if (nowCritical && !prevCritical) {
+        publishAlarmEvent("HIGH_TEMPERATURE_CRITICAL", tempNow);
+      }
+      prevEmergency = nowEmergency;
+      prevCritical  = nowCritical;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+void TaskNetworkMqtt(void* pvParameters) {
+  (void) pvParameters;
+  const TickType_t xPublishInterval = pdMS_TO_TICKS(3000);
+  TickType_t lastPublishTick = xTaskGetTickCount();
+
+  for (;;) {
+    ensureWiFiAndMqtt();
+
+    if ((xTaskGetTickCount() - lastPublishTick) >= xPublishInterval) {
+      lastPublishTick = xTaskGetTickCount();
+
+      SystemState snapshot;
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      snapshot = currentState;
+      xSemaphoreGive(stateMutex);
+
+      char payloadBuf[256];
+      buildTelemetryJson(snapshot, payloadBuf, sizeof(payloadBuf));
+
+      if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+        flushLittleFSBuffer();
+        bool ok = mqttClient.publish(TOPIC_TELEMETRY, payloadBuf, false);
+        if (ok) {
+          Serial.printf("[MQTT TX] %s -> %s\n", TOPIC_TELEMETRY, payloadBuf);
+        } else {
+          appendToLittleFSBuffer(payloadBuf);
+        }
+      } else {
+        appendToLittleFSBuffer(payloadBuf);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ===================== SETUP & LOOP =====================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\n=== Smart Industrial Room & Safety Interlock System ===");
+
+  pinMode(BTN_ESTOP_PIN, INPUT_PULLUP);
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_YELLOW_PIN, OUTPUT);
+  pinMode(LED_RED_PIN, OUTPUT);
+
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, HIGH);
+  digitalWrite(LED_RED_PIN, LOW);
+
+  analogReadResolution(12);
+  dht.begin();
+  initLittleFS();
+  setupWebGui();
+
+  sensorQueue   = xQueueCreate(10, sizeof(SensorReading));
+  stateMutex    = xSemaphoreCreateMutex();
+  isrSemaphore  = xSemaphoreCreateBinary();
+  sysEventGroup = xEventGroupCreate();
+
+  attachInterrupt(digitalPinToInterrupt(BTN_ESTOP_PIN), emergencyButtonISR, FALLING);
+
+  WiFi.mode(WIFI_STA);
+  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+  mqttClient.setCallback(mqttCallback);
+  mqttClient.setBufferSize(512);
+
+  xTaskCreatePinnedToCore(TaskSensor,       "TaskSensor",       4096, NULL, 2, NULL, 1);
+  xTaskCreatePinnedToCore(TaskControlLogic, "TaskControlLogic", 4096, NULL, 3, NULL, 1);
+  xTaskCreatePinnedToCore(TaskNetworkMqtt,  "TaskNetworkMqtt",  6144, NULL, 1, NULL, 0);
+}
+
+void loop() {
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
