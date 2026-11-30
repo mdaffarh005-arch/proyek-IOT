@@ -7,9 +7,8 @@
 #include <DHT.h>
 
 // ===================== KONFIGURASI JARINGAN & MQTT =====================
-// Di Wokwi gunakan SSID "Wokwi-GUEST" dan password ""; di breadboard/Wi-Fi nyata sesuaikan
-const char* WIFI_SSID      = "Wokwi-GUEST";
-const char* WIFI_PASS      = "";
+const char* WIFI_SSID      = "Desktop-Core";
+const char* WIFI_PASS      = "1234567890";
 
 const char* MQTT_SERVER    = "broker.hivemq.com";
 const uint16_t MQTT_PORT   = 1883;
@@ -25,10 +24,10 @@ const char* TOPIC_STATUS    = "factory/room3/status";
 const char* BUFFER_FILE_PATH = "/sensor_buffer.txt";
 
 // ===================== PEMETAAN PIN HARDWARE =====================
-#define DHT_PIN         21
+#define DHT_PIN         19   // DHT11 di D19
 #define DHT_TYPE        DHT11
 #define POT_ADC_PIN     34   // ADC1 (aman saat Wi-Fi aktif)
-#define BTN_ESTOP_PIN   25   // 1 Tombol: tekan cepat = Emergency Stop (ISR), tahan >=2s = Reset
+#define BTN_ESTOP_PIN   32   // 1 Tombol: tekan cepat = Emergency Stop (ISR), tahan >=2s = Reset
 #define LED_GREEN_PIN   26   // Aktuator / Relay (LED Hijau)
 #define LED_YELLOW_PIN  27   // Status / Mode AUTO-MANUAL (LED Kuning)
 #define LED_RED_PIN     14   // Alarm Kondisi Kritis / Emergency (LED Merah)
@@ -72,10 +71,13 @@ EventGroupHandle_t sysEventGroup;
 SystemState currentState;
 volatile bool isrTriggeredFlag = false;
 volatile uint32_t lastIsrMillis = 0;
+volatile uint32_t ignoreIsrUntilMs = 0; // Abaikan pantulan tombol sementara setelah reset
 
 // ===================== INTERRUPT SERVICE ROUTINE (ISR) =====================
 void IRAM_ATTR emergencyButtonISR() {
   uint32_t now = millis();
+  if (now < ignoreIsrUntilMs) return; // Abaikan release bounce setelah reset
+
   if (now - lastIsrMillis > 150) {
     lastIsrMillis = now;
     isrTriggeredFlag = true;
@@ -92,6 +94,9 @@ void clearEmergencyState(const char* source) {
   currentState.emergency = false;
   isrTriggeredFlag = false;
   xEventGroupClearBits(sysEventGroup, EVT_EMERGENCY_BIT);
+  if (!currentState.critical) {
+    digitalWrite(LED_RED_PIN, LOW);
+  }
   xSemaphoreGive(stateMutex);
   Serial.printf("[INTERLOCK] Status Emergency di-reset via %s.\n", source);
 }
@@ -119,11 +124,11 @@ bool initLittleFS() {
 
 void buildTelemetryJson(const SystemState& st, char* outBuf, size_t bufLen) {
   StaticJsonDocument<256> doc;
-  doc["temperature"] = serialized(String(st.temperature, 1));
-  doc["humidity"]    = serialized(String(st.humidity, 1));
+  doc["temperature"]   = serialized(String(st.temperature, 1));
+  doc["humidity"]      = serialized(String(st.humidity, 1));
   doc["potensiometer"] = serialized(String(st.potVoltage, 2));
-  doc["mode"]        = st.autoMode ? "AUTO" : "MANUAL";
-  doc["relay"]       = st.relayState ? 1 : 0;
+  doc["mode"]          = st.autoMode ? "AUTO" : "MANUAL";
+  doc["relay"]         = st.relayState ? 1 : 0;
 
   if (st.emergency) {
     doc["interlock_status"] = "EMERGENCY_STOP";
@@ -473,6 +478,8 @@ void ensureWiFiAndMqtt() {
 void TaskSensor(void* pvParameters) {
   (void) pvParameters;
   const TickType_t xDelay = pdMS_TO_TICKS(3000);
+  static float lastValidTemp = 0.0f;
+  static float lastValidHum  = 0.0f;
 
   for (;;) {
     float t = dht.readTemperature();
@@ -480,18 +487,22 @@ void TaskSensor(void* pvParameters) {
     int rawAdc = analogRead(POT_ADC_PIN);
     float voltage = (rawAdc / 4095.0f) * 3.3f;
 
+    SensorReading reading;
+    reading.potVoltage  = voltage;
+    reading.timestampMs = millis();
+
     if (!isnan(t) && !isnan(h)) {
-      SensorReading reading;
+      lastValidTemp = t;
+      lastValidHum  = h;
       reading.temperature = t;
       reading.humidity    = h;
-      reading.potVoltage  = voltage;
-      reading.timestampMs = millis();
-
-      xQueueSend(sensorQueue, &reading, pdMS_TO_TICKS(100));
     } else {
-      Serial.println("[SENSOR] Pembacaan DHT11 NaN, dilewati.");
+      reading.temperature = lastValidTemp;
+      reading.humidity    = lastValidHum;
+      Serial.println("[SENSOR] Pembacaan DHT11 NaN (potensiometer tetap dibaca).");
     }
 
+    xQueueSend(sensorQueue, &reading, pdMS_TO_TICKS(100));
     vTaskDelay(xDelay);
   }
 }
@@ -515,21 +526,36 @@ void TaskControlLogic(void* pvParameters) {
         resetDoneInHold = false;
       } else if (!resetDoneInHold && (millis() - holdStartMs >= 2000)) {
         resetDoneInHold = true;
+        ignoreIsrUntilMs = millis() + 1000; // Abaikan pantulan tombol selama 1 detik
+
         xSemaphoreTake(stateMutex, portMAX_DELAY);
         bool wasEmergency = currentState.emergency;
+        bool isAuto       = currentState.autoMode;
         currentState.emergency = false;
         isrTriggeredFlag = false;
         xEventGroupClearBits(sysEventGroup, EVT_EMERGENCY_BIT);
+
+        // Langsung matikan LED Merah jika suhu tidak kritis
+        if (!currentState.critical) {
+          digitalWrite(LED_RED_PIN, LOW);
+        }
         xSemaphoreGive(stateMutex);
+
+        // Kosongkan sisa antrean semaphore ISR jika sempat masuk
+        xSemaphoreTake(isrSemaphore, 0);
 
         if (wasEmergency) {
           Serial.println("[RESET] Long-press (>=2s) terdeteksi: Status Emergency di-reset.");
           digitalWrite(LED_YELLOW_PIN, LOW);
           vTaskDelay(pdMS_TO_TICKS(150));
-          digitalWrite(LED_YELLOW_PIN, HIGH);
+          digitalWrite(LED_YELLOW_PIN, isAuto ? HIGH : LOW);
         }
       }
     } else {
+      if (resetDoneInHold) {
+        // Tambah jeda 300ms saat tombol baru dilepas agar release bounce tidak memicu ISR
+        ignoreIsrUntilMs = millis() + 300;
+      }
       holdingBtn = false;
       resetDoneInHold = false;
     }
@@ -645,20 +671,25 @@ void setup() {
   analogReadResolution(12);
   dht.begin();
   initLittleFS();
-  setupWebGui();
 
+  // 1. Buat semua objek FreeRTOS terlebih dahulu
   sensorQueue   = xQueueCreate(10, sizeof(SensorReading));
   stateMutex    = xSemaphoreCreateMutex();
   isrSemaphore  = xSemaphoreCreateBinary();
   sysEventGroup = xEventGroupCreate();
 
+  // 2. Inisialisasi Wi-Fi SEBELUM setupWebGui() agar network stack (lwIP) siap
+  WiFi.mode(WIFI_STA);
+  setupWebGui();
+
+  // 3. Pasang interrupt & konfigurasi MQTT
   attachInterrupt(digitalPinToInterrupt(BTN_ESTOP_PIN), emergencyButtonISR, FALLING);
 
-  WiFi.mode(WIFI_STA);
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setBufferSize(512);
 
+  // 4. Jalankan FreeRTOS tasks
   xTaskCreatePinnedToCore(TaskSensor,       "TaskSensor",       4096, NULL, 2, NULL, 1);
   xTaskCreatePinnedToCore(TaskControlLogic, "TaskControlLogic", 4096, NULL, 3, NULL, 1);
   xTaskCreatePinnedToCore(TaskNetworkMqtt,  "TaskNetworkMqtt",  6144, NULL, 1, NULL, 0);
